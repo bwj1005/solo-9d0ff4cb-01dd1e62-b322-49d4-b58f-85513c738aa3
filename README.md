@@ -1,4 +1,4 @@
-# 装机镜像下载网关（FastAPI + 双 HTTP 上游 Range 取块）
+# 装机镜像下载网关（FastAPI + 双 HTTP 上游 Range 取块 + 原地更新）
 
 装机端提交镜像清单（镜像路径、总长度、块大小、各块 SHA-256、起读偏移），网关从
 **两个 HTTP 上游**按 `Range` 取块：**整块 SHA-256 验过之后**才把请求范围内的字节
@@ -7,16 +7,25 @@
 用**原清单 + 新偏移**续读。镜像边验边发，网关正文缓冲只占一个块，不随镜像大小增长；
 装机端断开后网关取消在途回源。
 
+装机盘放不下第二份镜像时，改用 **`POST /v1/update` 原地更新**：提交同一格式的目标
+清单，网关在**挂载的同尺寸镜像文件**上分块改写——原位已正确的块跳过；目标内容在
+盘上别处就从盘上复制；几块互相占位置（环）时**最多暂存一块**到内存解环；只有盘上
+完全没有的内容才走双上游回源；每块**写入前**先按目标摘要核对。两路都取不到所需块
+则报"未完成"并指出该块（已写好的块保留），同一清单重试时按盘上现状续作。
+
 配套的 `upstream/` 是一个可通过管理 API 注入 **断流（drop）/挂起（stall）/错块
 （corrupt）/500（error）/限速** 的本地模拟上游；`docker-compose.yml` 一键启动
-`gateway + upstream-a + upstream-b`，`scripts/selftest.py` 是 45 项端到端 API 自测。
+`gateway + upstream-a + upstream-b`，`scripts/selftest.py` 是 75 项端到端 API 自测。
 
 ---
 
 ## 1. 快速开始（Docker Compose）
 
 ```bash
-# 构建并启动三个服务（首次会拉 python:3.11-slim 并 pip 安装依赖）
+# 0. 生成模拟装机盘（原地更新的目标文件；会创建 fixtures/target/disk.img）
+python3 scripts/prepare_target.py            # 默认 mixed 场景，可用 --scenario 换
+
+# 1. 构建并启动三个服务（首次会拉 python:3.11-slim 并 pip 安装依赖）
 docker compose up --build
 
 # 方式 A：在容器网络内跑自测（推荐，与交付环境一致）
@@ -32,7 +41,7 @@ bash scripts/run_selftest.sh
 
 | 服务 | 地址 | 说明 |
 |---|---|---|
-| gateway | http://127.0.0.1:8000 | `POST /v1/download` |
+| gateway | http://127.0.0.1:8000 | `POST /v1/download`、`POST /v1/update` |
 | upstream-a | http://127.0.0.1:8081 | 镜像 `GET /images/demo.img`，故障管理 `/admin/*` |
 | upstream-b | http://127.0.0.1:8082 | 同上 |
 
@@ -42,7 +51,8 @@ bash scripts/run_selftest.sh
 python3 scripts/selftest.py \
   --gateway http://127.0.0.1:8000 \
   --upstream-a http://127.0.0.1:8081 \
-  --upstream-b http://127.0.0.1:8082
+  --upstream-b http://127.0.0.1:8082 \
+  --target-file fixtures/target/disk.img
 ```
 
 模拟上游启动时自动生成确定性夹具 `demo.img`（默认 16 MiB，64 × 256 KiB 块，
@@ -155,7 +165,99 @@ offset = 初始起读偏移（通常 0）
 
 ---
 
-## 3. 网关容错与流式实现要点
+## 3. 原地更新 API（装机盘放不下第二份镜像）
+
+### 3.1 发起原地更新：`POST /v1/update`
+
+请求体与 `POST /v1/download` **完全同格式**（`image_path / total_size / block_size /
+sha256_blocks`；`offset` 字段兼容接受但被忽略）。目标是网关侧配置的
+`UPDATE_TARGET_PATH`（Compose 中把宿主机 `./fixtures/target/` 挂到网关 `/target`，
+目标文件即 `/target/disk.img`，**普通文件模拟装机盘**）。目标文件必须已存在且
+长度 == `total_size`，否则 `409`（`target_not_found` / `target_size_mismatch`）。
+
+网关对目标文件**原地分块改写**，不改文件大小、不创建第二份镜像：
+
+1. **扫描**：分块读取目标文件，算出每块当前 SHA-256；
+2. **跳过**：当前摘要已等于目标摘要的块原样保留；
+3. **盘上复用**：块 `i` 的目标内容若在盘上另一位置 `j`（已完成的块优先），
+   先按目标摘要核对 `j` 的内容，再分块复制 `j → i`；
+4. **解环**：若若干块互相占着对方要写的位置（如两块互换），把其中**一块暂存
+   到内存**（任何时候最多一块），环断开后逐个落位，最后写回暂存块；
+5. **回源**：盘上完全没有的内容才走双上游（与下载相同的整块验签 + failover）；
+6. **核对**：每一块都是**先验后写**——内容摘要等于目标值才允许写入该块位置。
+
+完成响应 `200`（未列出的块即原位已正确、被跳过）：
+
+```json
+{
+  "status": "completed",
+  "target_path": "/target/disk.img",
+  "blocks": 64,
+  "summary": {
+    "already_ok": 57, "disk_copied": 2, "stash_written": 1, "disk_reused": 3,
+    "upstream_fetched": 4, "stash_ops": 1, "stash_peak_blocks": 1,
+    "blocks_written": 7, "bytes_written": 1835008, "elapsed_ms": 94
+  },
+  "block_actions": {
+    "3": "disk:9", "9": "stash:3",
+    "20": "upstream:a", "21": "upstream:a", "22": "upstream:a",
+    "30": "disk:31", "31": "upstream:a"
+  },
+  "failed_block": null,
+  "error": null
+}
+```
+
+`block_actions` 取值：`disk:<j>`（从盘上块 j 复制）、`stash:<j>`（块 j 曾暂存内存、
+从暂存写回）、`upstream:<name>`（双上游回源，name 为实际供数源）。
+
+### 3.2 未完成与重试
+
+所需块两路都取不到时，网关**停止本次更新**并返回 `409`，已写好的块全部保留：
+
+```json
+{
+  "status": "incomplete",
+  "failed_block": 21,
+  "summary": {"already_ok": 61, "upstream_fetched": 1, "blocks_written": 1, ...},
+  "error": {
+    "code": "block_unavailable",
+    "block": 21,
+    "failures": [
+      {"block": 21, "source": "a", "kind": "bad_sha256", "detail": "..."},
+      {"block": 21, "source": "b", "kind": "bad_sha256", "detail": "..."}
+    ],
+    "resume": "fix the upstreams and POST the same manifest again; ..."
+  }
+}
+```
+
+**重试即续作**：解除故障后用**同一清单**再次 `POST /v1/update`，网关重新扫描，
+已正确的块（含上次写好的）全部跳过，只补还差的块；全部正确时再跑一遍为空操作
+（`already_ok == blocks`，零回源）。若更新进程在"暂存后、写回前"崩溃，盘上丢失
+的那块内容会在重试时按"缺块"自动回源补齐。
+
+其他约束：同一时刻只允许一个更新（并发收到第二个返回 `409 update_in_progress`）；
+清单块数超过 `UPDATE_MAX_BLOCKS`（默认 1048576）返回 `400`；目标文件在更新期间
+被外部改动时，逐块"写前核对"会发现源块摘要不符并自动改为回源。
+
+### 3.3 演示（Compose 栈 + curl）
+
+```bash
+python3 scripts/prepare_target.py --scenario mixed   # 互换3/9 + 缺块20-22 + 内容移位30→31
+docker compose up --build -d
+curl -s http://127.0.0.1:8081/admin/manifest > /tmp/manifest.json
+curl -s -X POST http://127.0.0.1:8000/v1/update \
+  -H 'Content-Type: application/json' -d @/tmp/manifest.json | python3 -m json.tool
+# 再跑一遍：already_ok=64，零回源（幂等）
+```
+
+`prepare_target.py` 场景：`pristine`（完好）、`swap`（两块互换）、`missing`
+（若干块损坏）、`mixed`（三者混合，即 3.1 响应示例的来源）。
+
+---
+
+## 4. 网关容错与流式实现要点
 
 - **块几何**：块 `i` 的字节区间为 `[i*block_size, min((i+1)*block_size, total_size))`，
   上游请求头 `Range: bytes=<start>-<end_inclusive>`，要求 `206` 且 `Content-Range` 匹配。
@@ -175,6 +277,22 @@ offset = 初始起读偏移（通常 0）
 - **失败信号**：同块两路皆败时会话置 `failed` 并记录全部尝试；流提前结束（chunked
   终止），装机端按清单长度判定未完并续读。
 
+原地更新引擎（`updater.py`）要点：
+
+- **读依赖图**：块 `i` 的内容若取自盘上块 `j`，则有向边 `i → j`（`i` 必须先于
+  `j` 被改写）。源选择优先"已完成"的块（只读、不产生边），否则选盘上最低索引的
+  同内容块；盘上没有则为 `upstream` 终结点。
+- **拓扑执行**：堆维护"无未决读者"的块按索引升序落位；每写一块释放它持有的边。
+- **环与暂存**：堆空而余块未净即遇环（函数图每分量至多一个环）。取环上一块读入
+  内存暂存（其读者改读暂存、其位置变为可写），整环随级联在一个波次内解完，
+  暂存槽随即释放——因此**任意时刻暂存不超过一块**（响应 `stash_peak_blocks`
+  可证）。内容缺失本就由回源覆盖，故无需第二暂存槽。
+- **写前核对**：盘上复制先哈希源块、等于目标摘要才复制；暂存写回前重核内存
+  摘要；回源块由 fetcher 整块验签。任何与扫描结果不符的盘上变化都退化为回源。
+- **分块读写**：扫描/复制/写入均按 `UPDATE_IO_CHUNK_SIZE`（默认 1 MiB）分块，
+  `os.pread/pwrite` 定位读写；除"工作块 + 暂存块各 ≤ 1 块"外不持有镜像数据；
+  收尾 `fsync`。
+
 代码结构：
 
 ```
@@ -186,12 +304,13 @@ gateway/app/
   session.py     # 内存会话注册表与状态
   fetcher.py     # 单块 Range 拉取 + SHA-256 校验 + 双源 failover
   stream.py      # 块级编排、边验边发、取消/失败记账
+  updater.py     # 原地更新：扫描/规划/解环/分块改写/未完成记账
   main.py        # FastAPI 路由、lifespan、响应头
 ```
 
 ---
 
-## 4. 模拟上游与故障注入
+## 5. 模拟上游与故障注入
 
 `upstream/mock_upstream.py`（FastAPI + uvicorn，纯本地夹具）：
 
@@ -217,7 +336,7 @@ gateway/app/
 
 ---
 
-## 5. 配置项
+## 6. 配置项
 
 网关环境变量（见 `docker-compose.yml`）：
 
@@ -233,6 +352,9 @@ gateway/app/
 | `MAX_BLOCK_SIZE` | `67108864` | 清单允许的块大小上限（内存保护） |
 | `ATTEMPTS_PER_SOURCE` | `1` | 每个源每块的尝试次数 |
 | `SESSION_MAX` | `512` | 内存会话上限（FIFO 淘汰） |
+| `UPDATE_TARGET_PATH` | `/target/disk.img` | 原地更新目标（挂载的同尺寸镜像文件） |
+| `UPDATE_IO_CHUNK_SIZE` | `1048576` | 更新时扫描/复制/写入的分块大小（字节） |
+| `UPDATE_MAX_BLOCKS` | `1048576` | 原地更新允许的清单块数上限（内存保护） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 
 上游环境变量：`UPSTREAM_NAME`、`DATA_DIR`、`IMAGE_PATH`、`FIXTURE_SIZE_MB`、
@@ -240,7 +362,7 @@ gateway/app/
 
 ---
 
-## 6. 自测覆盖（`scripts/selftest.py`，纯标准库，45 项断言）
+## 7. 自测覆盖（`scripts/selftest.py`，纯标准库，75 项断言）
 
 1. **清单校验**：哈希条数不符、路径穿越、`offset==total`、缺字段 → 400/422；健康检查。
 2. **跨源补块 / 互相补齐**：A 的块 1 `drop`、块 2 `stall`、块 3 `corrupt` 全部由 B
@@ -255,13 +377,25 @@ gateway/app/
    清除故障后用原清单 + 该偏移续读，尾段与参考一致，首段+续段拼接后 64 块全部验签。
 5. **断开停源**：A 限速 100 KB/s，客户端在 A 收到块请求后立即关连接；A 在途请求
    归零、`cancelled` 计数 +1，随后 2 秒内请求数/字节数不再增长；网关会话 `canceled`。
+6. **原地更新**（`POST /v1/update`，目标文件由 `--target-file` 指定）：
+   - **两块互换**（块 3↔9）：两块均从盘上复用、恰好暂存一块解环、两上游
+     **零 Range 请求**，更新后全盘 64 块与清单一致；
+   - **内容移位**（块 30 内容被挪到块 31、原位置损坏）：块 30 从盘上块 31 复用，
+     块 31 回源，上游合计恰好 1 次 Range 请求；
+   - **缺块 + 两路皆坏 → 重试**：块 20/21/22 损坏且两上游对块 21 注入错块 →
+     `409 incomplete`、`failed_block=21`、两路各一条 `bad_sha256`；块 20 已写好
+     保留（0..20 与清单一致），21/22 仍是旧字节；解除故障后**同一清单重试**：
+     62 块跳过、只回源缺失 2 块（不重取已写好的块 20），全盘一致；再跑一遍
+     为空操作（64 块全跳过、零回源）；
+   - **目标校验**：尺寸不符 `409 target_size_mismatch`、文件缺失
+     `409 target_not_found`、清单非法 `400 invalid_manifest`。
 
 自测输出 JSON（`--result-file`）含每项 `name/ok/detail` 与汇总。实测结果见
 [`REPORT.md`](./REPORT.md)。
 
 ---
 
-## 7. 无 Docker 时的本地运行（开发/核验用）
+## 8. 无 Docker 时的本地运行（开发/核验用）
 
 需要 Python 3.11+ 与依赖（版本与 Dockerfile 锁定一致）：
 
@@ -277,13 +411,16 @@ pip install -r gateway/requirements.txt -r upstream/requirements.txt
 
 # 网关
 (cd gateway && UPSTREAM_URLS=http://127.0.0.1:18081,http://127.0.0.1:18082 \
-  UPSTREAM_NAMES=a,b \
+  UPSTREAM_NAMES=a,b UPDATE_TARGET_PATH=/tmp/idg-target/disk.img \
   python -m uvicorn app.main:app --host 127.0.0.1 --port 18000 &)
 
 python3 scripts/selftest.py \
   --gateway http://127.0.0.1:18000 \
   --upstream-a http://127.0.0.1:18081 \
-  --upstream-b http://127.0.0.1:18082
+  --upstream-b http://127.0.0.1:18082 \
+  --target-file /tmp/idg-target/disk.img
 ```
 
-或用 `scripts/prepare_fixture.py` 在宿主机生成夹具与清单供检查。
+或用 `scripts/prepare_fixture.py` 在宿主机生成夹具与清单供检查；原地更新的
+模拟装机盘由 `scripts/prepare_target.py --target /tmp/idg-target/disk.img` 生成
+（自测场景 6 会自行覆写该文件，无需预先准备）。

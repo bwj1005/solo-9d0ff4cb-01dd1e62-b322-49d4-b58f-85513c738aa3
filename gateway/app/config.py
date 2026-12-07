@@ -30,6 +30,9 @@ class Settings:
     max_block_size: int
     attempts_per_source: int
     session_max: int
+    update_target_path: str
+    update_io_chunk_size: int
+    update_max_blocks: int
     host: str
     port: int
 
@@ -48,6 +51,9 @@ def load_settings() -> Settings:
         max_block_size=int(os.environ.get("MAX_BLOCK_SIZE", str(64 * 1024 * 1024))),
         attempts_per_source=max(1, int(os.environ.get("ATTEMPTS_PER_SOURCE", "1"))),
         session_max=int(os.environ.get("SESSION_MAX", "512")),
+        update_target_path=os.environ.get("UPDATE_TARGET_PATH", "/target/disk.img"),
+        update_io_chunk_size=int(os.environ.get("UPDATE_IO_CHUNK_SIZE", "1048576")),
+        update_max_blocks=int(os.environ.get("UPDATE_MAX_BLOCKS", "1048576")),
         host=os.environ.get("GATEWAY_HOST", "0.0.0.0"),
         port=int(os.environ.get("GATEWAY_PORT", "8000")),
     )

@@ -81,7 +81,14 @@ services:
       YIELD_CHUNK_SIZE: "65536"
       MAX_BLOCK_SIZE: "67108864"
       ATTEMPTS_PER_SOURCE: "1"
+      UPDATE_TARGET_PATH: /target/disk.img
+      UPDATE_IO_CHUNK_SIZE: "1048576"
+      UPDATE_MAX_BLOCKS: "1048576"
       LOG_LEVEL: INFO
+    volumes:
+      # 挂载普通文件模拟装机盘：网关对该文件原地分块改写。
+      # 先运行 scripts/prepare_target.py 生成 fixtures/target/disk.img。
+      - ./fixtures/target:/target
     ports:
       - "8000:8000"
     healthcheck:
@@ -103,6 +110,7 @@ services:
         condition: service_healthy
     volumes:
       - ./scripts:/tests:ro
+      - ./fixtures/target:/target
     command:
       - python
       - /tests/selftest.py
@@ -112,6 +120,8 @@ services:
       - http://upstream-a:8080
       - --upstream-b
       - http://upstream-b:8080
+      - --target-file
+      - /target/disk.img
       - --result-file
       - /tmp/selftest-result.json
     restart: "no"

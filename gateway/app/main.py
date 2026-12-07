@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -16,6 +17,7 @@ from .models import CreateSessionRequest, DownloadRequest
 from .session import SessionRegistry
 from .sources import Source
 from .stream import stream_image
+from .updater import TargetError, run_update
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -42,15 +44,17 @@ async def lifespan(app: FastAPI):
         follow_redirects=False,
     )
     app.state.sessions = SessionRegistry(max_sessions=settings.session_max)
+    app.state.update_lock = asyncio.Lock()
     app.state.sources = tuple(
         Source(name=name, base_url=url)
         for name, url in zip(settings.upstream_names, settings.upstream_urls)
     )
     log.info(
-        "gateway started; upstreams=%s read_timeout=%ss block_chunk=%s",
+        "gateway started; upstreams=%s read_timeout=%ss block_chunk=%s update_target=%s",
         [(s.name, s.base_url) for s in app.state.sources],
         settings.read_timeout,
         settings.block_chunk_size,
+        settings.update_target_path,
     )
     try:
         yield
@@ -60,11 +64,13 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="装机镜像下载网关",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "客户端提交镜像清单（路径/总长度/块大小/各块 SHA-256/起读偏移），"
         "网关从两个 HTTP 上游按 Range 取块，整块验签后才发送范围内字节；"
         "单路断流或错块自动切换另一路，两路同块失败时截断响应并给出续读偏移。"
+        "另提供原地更新：POST /v1/update 按同一清单格式在挂载的同尺寸镜像文件上"
+        "分块改写（原位正确跳过、盘上复用、缺块回源、环解暂存最多一块）。"
     ),
     lifespan=lifespan,
 )
@@ -80,6 +86,7 @@ async def root() -> dict:
             "create_session": "POST /v1/sessions (manifest JSON -> session JSON)",
             "session_status": "GET /v1/sessions/{session_id}",
             "session_stream": "GET /v1/sessions/{session_id}/stream",
+            "update": "POST /v1/update (manifest JSON -> in-place update JSON)",
             "health": "GET /healthz",
         },
     }
@@ -194,3 +201,58 @@ async def stream_session(session_id: str):
         media_type="application/octet-stream",
         headers=_download_headers(session, manifest),
     )
+
+
+@app.post("/v1/update")
+async def post_update(request: DownloadRequest):
+    """Rewrite the mounted target file in place to match the manifest.
+
+    Same manifest format as ``POST /v1/download`` (``offset`` is accepted for
+    compatibility and ignored). The target is the server-configured
+    ``UPDATE_TARGET_PATH`` -- a mounted, same-size image file standing in for
+    the install disk. Blocks already correct are skipped; content found
+    elsewhere on the disk is reused locally; only missing content is fetched
+    from the dual upstreams. Overwrite cycles are broken with at most one
+    in-memory stash block (or an upstream re-fetch while the stash is held).
+
+    Returns ``200`` with ``status=completed`` when every block matches the
+    manifest afterwards, or ``409`` with ``status=incomplete`` naming
+    ``failed_block`` when both upstreams failed a needed block; blocks already
+    written are kept and re-POSTing the same manifest resumes from the
+    on-disk state.
+    """
+    try:
+        manifest = build_manifest(request, settings)
+    except ManifestError as exc:
+        return _error(400, "invalid_manifest", str(exc))
+    if manifest.n_blocks > settings.update_max_blocks:
+        return _error(
+            400,
+            "invalid_manifest",
+            f"manifest describes {manifest.n_blocks} blocks, above the in-place "
+            f"update limit UPDATE_MAX_BLOCKS={settings.update_max_blocks}",
+        )
+
+    lock = app.state.update_lock
+    if lock.locked():
+        return _error(
+            409, "update_in_progress", "another in-place update is currently running"
+        )
+    async with lock:
+        try:
+            result = await run_update(
+                app.state.http_client,
+                app.state.sources,
+                manifest,
+                settings,
+                settings.update_target_path,
+            )
+        except TargetError as exc:
+            return _error(409, exc.code, exc.message)
+        except OSError as exc:
+            return _error(500, "io_error", f"target file I/O failed: {exc}")
+
+    body = result.to_dict()
+    if result.status == "completed":
+        return JSONResponse(status_code=200, content=body)
+    return JSONResponse(status_code=409, content=body)

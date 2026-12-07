@@ -14,6 +14,13 @@ Runs against a live stack (docker compose or native processes) and verifies:
      second POST with the ORIGINAL manifest + that offset completes the image
   4. installer disconnect while an upstream is throttled mid-block cancels
      the upstream fetch (active requests -> 0, no further Range requests)
+  5. in-place update (POST /v1/update) on a mounted same-size file:
+     two swapped blocks are resolved from the disk itself with exactly one
+     stashed block and zero upstream requests; content displaced to another
+     position is reused locally while the displaced block is re-fetched;
+     missing blocks with both upstreams failing -> 409 incomplete naming the
+     block, written blocks kept, retry with the same manifest resumes from
+     the on-disk state and completes; target geometry validation.
 
 Stdlib only (http.client / json / hashlib), so it runs with system python3
 and inside the compose ``selftest`` profile image.
@@ -30,11 +37,13 @@ import json
 import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 DEFAULT_GATEWAY = "http://127.0.0.1:8000"
 DEFAULT_UPSTREAM_A = "http://127.0.0.1:8081"
 DEFAULT_UPSTREAM_B = "http://127.0.0.1:8082"
+DEFAULT_TARGET_FILE = str(Path(__file__).resolve().parent.parent / "fixtures" / "target" / "disk.img")
 
 # Chosen fault blocks (fixture default: 16 MiB / 256 KiB = 64 blocks).
 BLOCK_DROP_A = 1
@@ -44,6 +53,14 @@ BLOCK_CORRUPT_B = 7
 BLOCK_BOTH_FAIL = 10
 INTRA_OFFSET = 100_000          # inside block 0 (block size 262144)
 PARTIAL_READ = 50_000           # client reads this many bytes then aborts
+
+# In-place update scenario blocks.
+SWAP_BLOCK_A = 3
+SWAP_BLOCK_B = 9
+DISPLACE_CONTENT_BLOCK = 30     # its content is moved to block 31
+DISPLACE_HOLDER_BLOCK = 31
+MISSING_BLOCKS = (20, 21, 22)
+UPDATE_FAIL_BLOCK = 21          # both upstreams corrupt this one mid-scenario
 
 
 # --------------------------------------------------------------------------- #
@@ -295,12 +312,80 @@ def reset_upstreams(ua: str, ub: str) -> None:
         admin_json(base, "/admin/config", body={"throttle_bytes_per_sec": 0})
 
 
+def reset_stats(ua: str, ub: str) -> None:
+    for base in (ua, ub):
+        admin_json(base, "/admin/stats/reset", body={})
+
+
+def upstream_range_requests(ua: str, ub: str) -> tuple[int, int]:
+    _s1, sa = admin_json(ua, "/admin/stats")
+    _s2, sb = admin_json(ub, "/admin/stats")
+    return sa.get("range_requests", -1), sb.get("range_requests", -1)
+
+
+# --------------------------------------------------------------------------- #
+# in-place update helpers
+# --------------------------------------------------------------------------- #
+
+def post_update(gateway: str, manifest: dict, timeout: float = 120.0):
+    payload = {
+        "image_path": manifest["image_path"],
+        "total_size": manifest["total_size"],
+        "block_size": manifest["block_size"],
+        "sha256_blocks": manifest["sha256_blocks"],
+    }
+    status, _h, raw = http_request(gateway, "POST", "/v1/update", body=payload,
+                                   timeout=timeout)
+    try:
+        return status, json.loads(raw.decode("utf-8"))
+    except Exception:
+        return status, {"_raw": raw.decode("utf-8", "replace")}
+
+
+def junk_bytes(block_index: int, length: int) -> bytes:
+    """Deterministic junk that matches no real block of the fixture."""
+    tag = hashlib.sha256(f"selftest-junk:{block_index}".encode()).digest()
+    return (tag * ((length // len(tag)) + 1))[:length]
+
+
+def write_target_file(path: Path, image: bytes, block_size: int, modify) -> None:
+    """(Re)create the simulated install disk from the reference image."""
+    buf = bytearray(image)
+    modify(buf)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(buf)
+
+
+def replace_block(buf: bytearray, block_size: int, index: int, data: bytes) -> None:
+    start = index * block_size
+    end = min(start + block_size, len(buf))
+    buf[start:end] = data[: end - start]
+
+
+def target_block_hashes(path: Path, block_size: int, n_blocks: int, total: int) -> list[str]:
+    hashes = []
+    with open(path, "rb") as f:
+        for i in range(n_blocks):
+            length = min(block_size, total - i * block_size)
+            hashes.append(hashlib.sha256(f.read(length)).hexdigest())
+    return hashes
+
+
+def count_ok_blocks(hashes: list[str], manifest: dict) -> int:
+    return sum(1 for got, want in zip(hashes, manifest["sha256_blocks"]) if got == want)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Gateway end-to-end self-test")
     parser.add_argument("--gateway", default=DEFAULT_GATEWAY)
     parser.add_argument("--upstream-a", default=DEFAULT_UPSTREAM_A)
     parser.add_argument("--upstream-b", default=DEFAULT_UPSTREAM_B)
     parser.add_argument("--result-file", default="/tmp/idg-selftest-result.json")
+    parser.add_argument("--target-file", default=DEFAULT_TARGET_FILE,
+                        help="simulated install-disk file the gateway rewrites via "
+                             "/v1/update (must be the same file the gateway sees; "
+                             "default: %(default)s)")
     parser.add_argument("--keep-faults", action="store_true",
                         help="do not reset faults at start/end (debug)")
     args = parser.parse_args()
@@ -618,6 +703,185 @@ def main() -> int:
     report.check("网关记录该会话 canceled",
                  canceled_session is not None and canceled_session.get("state") == "canceled",
                  f"session={canceled_session and canceled_session.get('state')}")
+
+    # cleanup
+    reset_upstreams(ua, ub)
+
+    # ---- scenario 5: in-place update on the mounted target file -----------
+    report.section("6. 原地更新：两块互换 / 盘上复用 / 缺块回源 / 失败后重试")
+    target_file = Path(args.target_file)
+
+    st, _cr, image_bytes = range_reference(ua, image_path, 0, total)
+    report.check("直连上游取完整参考镜像（用于构造装机盘场景）",
+                 st == 206 and len(image_bytes) == total,
+                 f"status={st} len={len(image_bytes)}")
+
+    # -- 6.1 two swapped blocks: on-disk reuse + one-block stash, zero upstream
+    def make_swap(buf: bytearray) -> None:
+        a, b = SWAP_BLOCK_A * block_size, SWAP_BLOCK_B * block_size
+        buf[a:a + block_size], buf[b:b + block_size] = \
+            buf[b:b + block_size], buf[a:a + block_size]
+
+    write_target_file(target_file, image_bytes, block_size, make_swap)
+    reset_stats(ua, ub)
+    st, body = post_update(gw, manifest)
+    summary = body.get("summary", {})
+    actions = body.get("block_actions", {})
+    report.check("两块互换：更新完成",
+                 st == 200 and body.get("status") == "completed",
+                 f"status={st} body={json.dumps(body, ensure_ascii=False)[:400]}")
+    report.check("两块互换：其余块原位正确被跳过",
+                 summary.get("already_ok") == n_blocks - 2,
+                 f"already_ok={summary.get('already_ok')} n_blocks={n_blocks}")
+    report.check("两块互换：两块均从盘上复用、零回源",
+                 summary.get("disk_reused") == 2 and summary.get("upstream_fetched") == 0,
+                 f"summary={summary}")
+    report.check("两块互换：恰好暂存一块解环（额外暂存 <= 1 块）",
+                 summary.get("stash_ops") == 1 and summary.get("stash_peak_blocks") == 1,
+                 f"stash_ops={summary.get('stash_ops')} peak={summary.get('stash_peak_blocks')}")
+    report.check("两块互换：块动作为一盘拷一暂存",
+                 actions.get(str(SWAP_BLOCK_A)) == f"disk:{SWAP_BLOCK_B}"
+                 and actions.get(str(SWAP_BLOCK_B)) == f"stash:{SWAP_BLOCK_A}",
+                 f"actions[{SWAP_BLOCK_A}]={actions.get(str(SWAP_BLOCK_A))} "
+                 f"actions[{SWAP_BLOCK_B}]={actions.get(str(SWAP_BLOCK_B))}")
+    ra, rb = upstream_range_requests(ua, ub)
+    report.check("两块互换：两个上游均零 Range 请求（完全未回源）",
+                 ra == 0 and rb == 0, f"A={ra} B={rb}")
+    hashes = target_block_hashes(target_file, block_size, n_blocks, total)
+    report.check("两块互换：更新后全盘逐块与清单一致",
+                 hashes == manifest["sha256_blocks"],
+                 f"ok={count_ok_blocks(hashes, manifest)}/{n_blocks}")
+
+    # -- 6.2 content displaced to another position: local reuse + 1 upstream --
+    def make_displace(buf: bytearray) -> None:
+        start = DISPLACE_CONTENT_BLOCK * block_size
+        content = image_bytes[start:start + block_size]
+        replace_block(buf, block_size, DISPLACE_HOLDER_BLOCK, content)
+        replace_block(buf, block_size, DISPLACE_CONTENT_BLOCK,
+                      junk_bytes(DISPLACE_CONTENT_BLOCK, block_size))
+
+    write_target_file(target_file, image_bytes, block_size, make_displace)
+    reset_stats(ua, ub)
+    st, body = post_update(gw, manifest)
+    summary = body.get("summary", {})
+    actions = body.get("block_actions", {})
+    report.check("块内容移位：更新完成",
+                 st == 200 and body.get("status") == "completed",
+                 f"status={st} body={json.dumps(body, ensure_ascii=False)[:400]}")
+    report.check("块内容移位：块 %d 从盘上块 %d 复用" % (DISPLACE_CONTENT_BLOCK, DISPLACE_HOLDER_BLOCK),
+                 actions.get(str(DISPLACE_CONTENT_BLOCK)) == f"disk:{DISPLACE_HOLDER_BLOCK}",
+                 f"action={actions.get(str(DISPLACE_CONTENT_BLOCK))}")
+    report.check("块内容移位：块 %d 盘上无内容而回源" % DISPLACE_HOLDER_BLOCK,
+                 str(actions.get(str(DISPLACE_HOLDER_BLOCK), "")).startswith("upstream:"),
+                 f"action={actions.get(str(DISPLACE_HOLDER_BLOCK))}")
+    report.check("块内容移位：仅 1 块回源、未动用暂存",
+                 summary.get("upstream_fetched") == 1 and summary.get("stash_ops") == 0,
+                 f"summary={summary}")
+    ra, rb = upstream_range_requests(ua, ub)
+    report.check("块内容移位：上游合计恰好 1 次 Range 请求",
+                 ra + rb == 1, f"A={ra} B={rb}")
+    hashes = target_block_hashes(target_file, block_size, n_blocks, total)
+    report.check("块内容移位：更新后全盘逐块与清单一致",
+                 hashes == manifest["sha256_blocks"],
+                 f"ok={count_ok_blocks(hashes, manifest)}/{n_blocks}")
+
+    # -- 6.3 missing blocks + both upstreams fail -> incomplete -> retry -----
+    def make_missing(buf: bytearray) -> None:
+        for b in MISSING_BLOCKS:
+            replace_block(buf, block_size, b, junk_bytes(b, block_size))
+
+    write_target_file(target_file, image_bytes, block_size, make_missing)
+    st, fbody = admin_json(ua, "/admin/faults",
+                           body={"rules": [{"block": UPDATE_FAIL_BLOCK, "mode": "corrupt"}]})
+    ok_inject = st == 200 and fbody.get("ok")
+    st, fbody = admin_json(ub, "/admin/faults",
+                           body={"rules": [{"block": UPDATE_FAIL_BLOCK, "mode": "corrupt"}]})
+    ok_inject = ok_inject and st == 200 and fbody.get("ok")
+    report.check("缺块场景：两上游对块 %d 注入错块" % UPDATE_FAIL_BLOCK,
+                 bool(ok_inject), f"ok={ok_inject}")
+
+    reset_stats(ua, ub)
+    st, body = post_update(gw, manifest)
+    summary = body.get("summary", {})
+    report.check("缺块场景：两路皆取不到时报未完成并指出该块",
+                 st == 409 and body.get("status") == "incomplete"
+                 and body.get("failed_block") == UPDATE_FAIL_BLOCK,
+                 f"status={st} failed_block={body.get('failed_block')} "
+                 f"body={json.dumps(body, ensure_ascii=False)[:400]}")
+    failures = (body.get("error") or {}).get("failures", [])
+    report.check("缺块场景：错误明细含两路各一条 bad_sha256",
+                 len(failures) == 2
+                 and {f.get("source") for f in failures} == {"a", "b"}
+                 and all(f.get("kind") == "bad_sha256" for f in failures),
+                 f"failures={failures}")
+    report.check("缺块场景：失败前已回源写好块 %d" % (UPDATE_FAIL_BLOCK - 1),
+                 summary.get("upstream_fetched") == 1,
+                 f"summary={summary}")
+    hashes = target_block_hashes(target_file, block_size, n_blocks, total)
+    report.check("缺块场景：已写好的块保留（块 0..%d 与清单一致）" % (UPDATE_FAIL_BLOCK - 1),
+                 all(hashes[i] == manifest["sha256_blocks"][i]
+                     for i in range(UPDATE_FAIL_BLOCK)),
+                 f"ok={count_ok_blocks(hashes, manifest)}/{n_blocks}")
+    report.check("缺块场景：失败块及其后块仍是旧字节（未半成品写入）",
+                 all(hashes[i] != manifest["sha256_blocks"][i]
+                     for i in MISSING_BLOCKS if i >= UPDATE_FAIL_BLOCK),
+                 f"blocks={[i for i in MISSING_BLOCKS if i >= UPDATE_FAIL_BLOCK]}")
+
+    reset_upstreams(ua, ub)
+    reset_stats(ua, ub)
+    st, body = post_update(gw, manifest)
+    summary = body.get("summary", {})
+    report.check("缺块场景：解除故障后用同一清单重试完成",
+                 st == 200 and body.get("status") == "completed",
+                 f"status={st} body={json.dumps(body, ensure_ascii=False)[:400]}")
+    report.check("缺块场景：重试按盘上现状续作（已正确块跳过、仅回源缺失 2 块）",
+                 summary.get("already_ok") == n_blocks - 2
+                 and summary.get("upstream_fetched") == 2,
+                 f"summary={summary}")
+    ra, rb = upstream_range_requests(ua, ub)
+    report.check("缺块场景：重试只取缺失块（不重取已写好的块）",
+                 ra + rb == 2, f"A={ra} B={rb}")
+    hashes = target_block_hashes(target_file, block_size, n_blocks, total)
+    report.check("缺块场景：重试后全盘逐块与清单一致",
+                 hashes == manifest["sha256_blocks"],
+                 f"ok={count_ok_blocks(hashes, manifest)}/{n_blocks}")
+
+    reset_stats(ua, ub)
+    st, body = post_update(gw, manifest)
+    summary = body.get("summary", {})
+    report.check("缺块场景：完成后同一清单再跑为空操作（全部跳过、零回源）",
+                 st == 200 and summary.get("already_ok") == n_blocks
+                 and summary.get("upstream_fetched") == 0,
+                 f"summary={summary}")
+    ra, rb = upstream_range_requests(ua, ub)
+    report.check("缺块场景：空操作运行两上游零 Range 请求",
+                 ra + rb == 0, f"A={ra} B={rb}")
+
+    # -- 6.4 target geometry / manifest validation ---------------------------
+    write_target_file(target_file, image_bytes[:-4096], block_size, lambda buf: None)
+    st, body = post_update(gw, manifest)
+    report.check("目标文件尺寸不符被拒绝（409 target_size_mismatch）",
+                 st == 409 and "target_size_mismatch" in json.dumps(body),
+                 f"status={st} body={json.dumps(body, ensure_ascii=False)[:200]}")
+
+    target_file.unlink()
+    st, body = post_update(gw, manifest)
+    report.check("目标文件缺失被拒绝（409 target_not_found）",
+                 st == 409 and "target_not_found" in json.dumps(body),
+                 f"status={st} body={json.dumps(body, ensure_ascii=False)[:200]}")
+
+    bad_manifest = dict(manifest, sha256_blocks=manifest["sha256_blocks"][:-1])
+    st, body = post_update(gw, bad_manifest)
+    report.check("更新清单哈希条数不符被拒绝（400 invalid_manifest）",
+                 st == 400 and "invalid_manifest" in json.dumps(body),
+                 f"status={st}")
+
+    # leave a pristine, fully-updated disk behind for manual inspection
+    write_target_file(target_file, image_bytes, block_size, lambda buf: None)
+    st, body = post_update(gw, manifest)
+    report.check("恢复完好装机盘后同清单为空操作",
+                 st == 200 and body.get("summary", {}).get("already_ok") == n_blocks,
+                 f"status={st} summary={body.get('summary')}")
 
     # cleanup
     reset_upstreams(ua, ub)
